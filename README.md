@@ -68,11 +68,13 @@ sodium new-branch <name>
 sodium commit -m "<message>"
 sodium merge-main <feature>
 sodium push
+sodium sync
 sodium remotes
 sodium add-github [--owner <org>] [--name <repo>] [--public|--private] [--yes]
 sodium init-remote [--name <repo>] [--yes] [--force]
 ```
 
+- `sodium sync` : `git fetch` puis rattrapage d'`origin/main`. Un commit local qui ne diffère d'origin que par `ROADMAP.md` ou par des jumeaux de noms NFD est abandonné (`reset --keep`) ; sinon `rebase --autostash`. Une modification locale qui contredit origin arrête tout sans rien toucher. `sodium commit` l'exécute d'abord, exclut les `*.sync-conflict-*` de Syncthing, retire de l'index les chemins NFD dont le jumeau NFC est suivi avec le même contenu, et force `core.precomposeunicode=true` sous macOS.
 - `sodium remotes` : vue croisée des remotes Git physiques (`git remote -v`) et des miroirs déclarés dans `sodium.toml`. Champ `source` ∈ `git`, `sodium-config`, `both` ; champ `mismatch` si les URLs divergent.
 - `sodium add-github` : crée le repo côté GitHub via `gh repo create` (CLI `gh` requise et authentifiée), ajoute le remote local `github`, et propose d'ajouter la section `[projects.<repo>.mirrors.github]` à `sodium.toml`. Owner par défaut `d6soft`, nom du repo déduit du dossier courant. Prompts interactifs sur stderr (visibilité, confirmations) ; le JSON final reste sur stdout. Mode non-interactif : `--public|--private --yes`.
 - `sodium init-remote` : crée le bare repo sur `remote_host:remote_path/<repo>.git` (par SSH, `git init --bare`) puis ajoute le remote local `origin`. Nom du repo déduit du dossier courant ou forcé via `--name`. Refuse si `origin` existe déjà localement. Si le bare existe déjà côté serveur : prompt interactif (réutiliser / écraser / annuler), ou `--force` en mode `--yes` pour écraser sans demander.

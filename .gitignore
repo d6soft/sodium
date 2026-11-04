@@ -30,3 +30,4 @@ target/
 
 # --- Titan-managed (read-only, local only) ---
 ROADMAP.md
+.claude-active

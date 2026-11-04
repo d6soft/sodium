@@ -24,6 +24,7 @@ pub fn try_dispatch(args: &[String]) -> bool {
         Some("commit") => "commit",
         Some("merge-main") => "merge-main",
         Some("push") => "push",
+        Some("sync") => "sync",
         Some("remotes") => "remotes",
         Some("add-github") => "add-github",
         Some("init-remote") => "init-remote",
@@ -38,6 +39,7 @@ pub fn try_dispatch(args: &[String]) -> bool {
         "commit" => run_commit(&args[2..]),
         "merge-main" => run_merge_main(&args[2..]),
         "push" => run_push(&args[2..]),
+        "sync" => run_sync(&args[2..]),
         "remotes" => run_remotes(&args[2..]),
         "add-github" => run_add_github(&args[2..]),
         "init-remote" => run_init_remote(&args[2..]),
@@ -94,6 +96,23 @@ fn run_commit(args: &[String]) {
     let repo = resolve_repo(path, action);
     let result = git_ops::git_commit(&repo, &message, &[]);
     audit::log("cli", &repo, action, &message, result.as_deref().map_err(|s| s.as_str()));
+    match result {
+        Ok(msg) => emit_ok(action, msg, None),
+        Err(e) => {
+            emit_err(action, &e);
+            exit(1);
+        }
+    }
+}
+
+/// TT3593 : rattrape origin/main (fetch + alignement d'un doublon ou rebase
+/// --autostash). Première étape du flow `ship`.
+fn run_sync(args: &[String]) {
+    let action = "sync";
+    let (path, _) = parse_path_flag(args);
+    let repo = resolve_repo(path, action);
+    let result = git_ops::git_sync_origin(&repo);
+    audit::log("cli", &repo, action, "", result.as_deref().map_err(|s| s.as_str()));
     match result {
         Ok(msg) => emit_ok(action, msg, None),
         Err(e) => {

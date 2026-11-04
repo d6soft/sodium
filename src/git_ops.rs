@@ -229,19 +229,27 @@ pub fn git_commit(path: &Path, message: &str, files: &[String]) -> Result<String
         return Err("Empty commit message".into());
     }
 
+    // TT3593 : sous macOS, les noms de fichiers doivent entrer dans git en NFC.
+    #[cfg(target_os = "macos")]
+    let _ = git(path, &["config", "core.precomposeunicode", "true"]);
+
+    // TT3593 : rattraper origin/main avant de commiter (postes synchronisés
+    // par Syncthing sans .git), pour ne jamais recommiter un travail distant.
+    let synced = git_sync_origin(path)?;
+
     // TT705: Auto-clean tracked files matching .gitignore before staging
     let cleaned = git_clean_tracked_ignored(path);
 
-    // Stage files
+    // Stage files (jamais les copies de conflit Syncthing)
     if files.is_empty() {
         Command::new("git")
-            .args(["add", "-A"])
+            .args(["add", "-A", "--", ".", SYNC_CONFLICT_EXCLUDE])
             .current_dir(path)
             .output()
             .map_err(|e| format!("{}", e))?;
     } else {
         let mut args: Vec<&str> = vec!["add", "--"];
-        for f in files {
+        for f in files.iter().filter(|f| !f.contains(".sync-conflict-")) {
             args.push(f.as_str());
         }
         Command::new("git")
@@ -251,6 +259,12 @@ pub fn git_commit(path: &Path, message: &str, files: &[String]) -> Result<String
             .map_err(|e| format!("{}", e))?;
     }
 
+    let nfd = drop_nfd_twins(path)?;
+
+    if git(path, &["diff", "--cached", "--quiet"]).is_ok() {
+        return Err(format!("Rien à commiter : {}", synced));
+    }
+
     let output = Command::new("git")
         .args(["commit", "-m", message])
         .current_dir(path)
@@ -258,12 +272,14 @@ pub fn git_commit(path: &Path, message: &str, files: &[String]) -> Result<String
         .map_err(|e| format!("{}", e))?;
 
     if output.status.success() {
-        let suffix = if cleaned > 0 {
-            format!(" ({} cached files cleaned)", cleaned)
-        } else {
-            String::new()
-        };
-        Ok(format!("Commit recorded: {}{}", message, suffix))
+        let mut suffix = String::new();
+        if cleaned > 0 {
+            suffix.push_str(&format!(" ({} cached files cleaned)", cleaned));
+        }
+        if nfd > 0 {
+            suffix.push_str(&format!(" ({} doublons NFD retirés)", nfd));
+        }
+        Ok(format!("Commit recorded: {}{} — {}", message, suffix, synced))
     } else {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(err)
@@ -646,4 +662,196 @@ fn emit_ship_milestones(path: &Path, before: Option<&str>) {
             .stderr(std::process::Stdio::null())
             .status();
     }
+}
+
+// ── TT3593 : rattrapage d'origin et doublons NFD ─────────────────────────
+
+/// Pathspec qui écarte les copies de conflit Syncthing de `git add`.
+const SYNC_CONFLICT_EXCLUDE: &str = ":(exclude,glob)**/*.sync-conflict-*";
+
+/// Fichiers régénérés localement (Titan) : en cas d'écart, la version
+/// distante fait foi.
+const GENERATED: &[&str] = &["ROADMAP.md"];
+
+/// Lance `git <args>` ; Ok(stdout) si le code retour vaut 0, Err(stderr) sinon.
+fn git(path: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(path)
+        .output()
+        .map_err(|e| format!("git {}: {}", args.join(" "), e))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let out = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if err.is_empty() { out } else { err })
+    }
+}
+
+fn split_z(s: &str) -> impl Iterator<Item = &str> {
+    s.split('\0').filter(|p| !p.is_empty())
+}
+
+fn nfc(p: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    p.nfc().collect()
+}
+
+/// Blob d'un chemin dans un commit (`rev:path`), None s'il n'y existe pas.
+fn blob_at(path: &Path, rev: &str, file: &str) -> Option<String> {
+    git(path, &["rev-parse", "--verify", "--quiet", &format!("{rev}:{file}")])
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// Un écart entre HEAD et origin/main est bénin s'il porte sur un fichier
+/// généré, ou sur un nom NFD dont le jumeau NFC a le même contenu.
+fn benign_diff(path: &Path, file: &str) -> bool {
+    if GENERATED.contains(&file) {
+        return true;
+    }
+    let twin = nfc(file);
+    if twin == file {
+        return false;
+    }
+    ["HEAD", "origin/main"].iter().all(|rev| match blob_at(path, rev, file) {
+        None => true,
+        Some(b) => blob_at(path, rev, &twin).as_deref() == Some(b.as_str()),
+    })
+}
+
+/// Rattrape origin/main avant un commit (TT3593). Les postes synchronisés
+/// par Syncthing sans `.git` reçoivent les fichiers d'un commit distant
+/// sous forme de modifications locales : on les recale sur origin/main au
+/// lieu de les recommiter.
+///
+/// - origin injoignable ou sans main : rien à faire, non bloquant ;
+/// - HEAD contient déjà origin/main : à jour ;
+/// - commits locaux qui ne diffèrent d'origin/main que par des écarts
+///   bénins (doublon) : la branche est alignée sur origin/main ;
+/// - sinon : `rebase --autostash origin/main`, annulé en cas de conflit.
+pub fn git_sync_origin(path: &Path) -> Result<String, String> {
+    if git_fetch(path).is_err() {
+        return Ok("origin injoignable, rattrapage sauté".into());
+    }
+    if git(path, &["rev-parse", "--verify", "--quiet", "origin/main"]).is_err() {
+        return Ok("pas de origin/main".into());
+    }
+    if git(path, &["merge-base", "--is-ancestor", "origin/main", "HEAD"]).is_ok() {
+        return Ok("à jour avec origin/main".into());
+    }
+
+    // Fichiers générés : la version distante fait foi.
+    for f in GENERATED {
+        if blob_at(path, "HEAD", f).is_some() {
+            let _ = git(path, &["checkout", "HEAD", "--", f]);
+        }
+    }
+
+    // Fichiers non suivis apportés par Syncthing et ajoutés par origin :
+    // identiques, ils seront recréés par git ; différents, on s'arrête.
+    let added = git(path, &["diff", "--name-only", "-z", "--diff-filter=A", "HEAD", "origin/main"])?;
+    for f in split_z(&added) {
+        let full = path.join(f);
+        if !full.is_file() || git(path, &["ls-files", "--error-unmatch", "--", f]).is_ok() {
+            continue;
+        }
+        let local = git(path, &["hash-object", "--", f])?;
+        if Some(local.trim().to_string()) != blob_at(path, "origin/main", f) {
+            return Err(format!("{f} : fichier local non suivi, différent de celui d'origin/main — à arbitrer"));
+        }
+        std::fs::remove_file(&full).map_err(|e| format!("{f}: {e}"))?;
+    }
+
+    // Modifications locales sur des fichiers qu'origin modifie aussi :
+    // identiques à origin (cas Syncthing), on les rend à git qui les
+    // rapportera ; différentes, c'est un vrai conflit et on s'arrête avant
+    // de toucher à quoi que ce soit (l'autostash les remettrait en conflit).
+    let upstream = git(path, &["diff", "--name-only", "-z", "HEAD", "origin/main"])?;
+    let upstream: HashSet<&str> = split_z(&upstream).collect();
+    let local = git(path, &["diff", "--name-only", "-z", "HEAD"])?;
+    let mut clash = Vec::new();
+    for f in split_z(&local).filter(|f| upstream.contains(f)) {
+        let theirs = blob_at(path, "origin/main", f);
+        let mine = if path.join(f).is_file() {
+            git(path, &["hash-object", "--", f]).ok().map(|s| s.trim().to_string())
+        } else {
+            None
+        };
+        if mine == theirs {
+            git(path, &["checkout", "HEAD", "--", f]).or_else(|_| git(path, &["rm", "--cached", "--quiet", "--", f]))?;
+        } else {
+            clash.push(f.to_string());
+        }
+    }
+    if !clash.is_empty() {
+        return Err(format!(
+            "modifications locales en conflit avec origin/main, rien n'a été touché : {}",
+            clash.join(", ")
+        ));
+    }
+
+    let ahead: usize = git(path, &["rev-list", "--count", "origin/main..HEAD"])?
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    let behind = git(path, &["rev-list", "--count", "HEAD..origin/main"])?.trim().to_string();
+
+    if ahead > 0 {
+        let diff = git(path, &["diff", "--name-only", "-z", "HEAD", "origin/main"])?;
+        if split_z(&diff).all(|f| benign_diff(path, f)) {
+            git(path, &["reset", "--keep", "origin/main"])
+                .map_err(|e| format!("alignement sur origin/main refusé : {e}"))?;
+            return Ok(format!("{ahead} commit(s) local(aux) doublon(s) d'origin abandonné(s), aligné sur origin/main"));
+        }
+    }
+
+    match git(path, &["rebase", "--autostash", "origin/main"]) {
+        Ok(_) => Ok(format!("rattrapé origin/main ({behind} commit(s))")),
+        Err(e) => {
+            let _ = git(path, &["rebase", "--abort"]);
+            Err(format!("conflit en rattrapant origin/main, rebase annulé : {e}"))
+        }
+    }
+}
+
+/// Retire de l'index les chemins NFD dont le jumeau NFC est suivi avec le
+/// même contenu (TT3593, commits macOS sans `core.precomposeunicode`).
+/// Le fichier NFD est aussi supprimé du disque quand il est distinct du
+/// jumeau (Linux) ; sous macOS les deux noms désignent le même fichier.
+/// Refuse si le contenu diffère. Renvoie le nombre de doublons retirés.
+fn drop_nfd_twins(path: &Path) -> Result<usize, String> {
+    let listing = git(path, &["ls-files", "-s", "-z"])?;
+    let index: std::collections::HashMap<String, String> = split_z(&listing)
+        .filter_map(|l| {
+            let (meta, file) = l.split_once('\t')?;
+            Some((file.to_string(), meta.split(' ').nth(1)?.to_string()))
+        })
+        .collect();
+
+    let mut dropped = 0;
+    for (file, blob) in &index {
+        let twin = nfc(file);
+        if twin == *file {
+            continue;
+        }
+        let Some(twin_blob) = index.get(&twin) else { continue };
+        if twin_blob != blob {
+            return Err(format!("{twin} existe sous deux formes Unicode (NFC/NFD) au contenu différent — à arbitrer"));
+        }
+        git(path, &["rm", "--cached", "--quiet", "--", file])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (path.join(file), path.join(&twin));
+            if let (Ok(ma), Ok(mb)) = (std::fs::metadata(&a), std::fs::metadata(&b)) {
+                if ma.ino() != mb.ino() {
+                    let _ = std::fs::remove_file(&a);
+                }
+            }
+        }
+        dropped += 1;
+    }
+    Ok(dropped)
 }
