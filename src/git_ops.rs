@@ -229,10 +229,6 @@ pub fn git_commit(path: &Path, message: &str, files: &[String]) -> Result<String
         return Err("Empty commit message".into());
     }
 
-    // TT3593 : sous macOS, les noms de fichiers doivent entrer dans git en NFC.
-    #[cfg(target_os = "macos")]
-    let _ = git(path, &["config", "core.precomposeunicode", "true"]);
-
     // TT3593 : rattraper origin/main avant de commiter (postes synchronisés
     // par Syncthing sans .git), pour ne jamais recommiter un travail distant.
     let synced = git_sync_origin(path)?;
@@ -732,6 +728,10 @@ fn benign_diff(path: &Path, file: &str) -> bool {
 ///   bénins (doublon) : la branche est alignée sur origin/main ;
 /// - sinon : `rebase --autostash origin/main`, annulé en cas de conflit.
 pub fn git_sync_origin(path: &Path) -> Result<String, String> {
+    // Sous macOS, les noms de fichiers doivent entrer dans git en NFC, dès
+    // le rattrapage (TT3599) et pas seulement au commit.
+    #[cfg(target_os = "macos")]
+    let _ = git(path, &["config", "core.precomposeunicode", "true"]);
     let before = vanished(path);
     let twins = nfd_twins(path).unwrap_or_default();
     let msg = sync_inner(path)?;
@@ -752,7 +752,7 @@ pub fn git_sync_origin(path: &Path) -> Result<String, String> {
     // disparaître du disque.
     let lost: Vec<String> = vanished(path).into_iter().filter(|f| !before.contains(f)).collect();
     for f in &lost {
-        git(path, &["checkout", "HEAD", "--", f])?;
+        git_raw(path, &["checkout", "HEAD", "--", f])?;
     }
     Ok(if lost.is_empty() { msg } else { format!("{msg}, {} fichier(s) restauré(s)", lost.len()) })
 }
@@ -813,7 +813,7 @@ fn sync_inner(path: &Path) -> Result<String, String> {
             None
         };
         if mine == theirs {
-            git(path, &["checkout", "HEAD", "--", f]).or_else(|_| git(path, &["rm", "--cached", "--quiet", "--", f]))?;
+            git_raw(path, &["checkout", "HEAD", "--", f]).or_else(|_| git_raw(path, &["rm", "--cached", "--quiet", "--", f]))?;
         } else {
             clash.push(f.to_string());
         }
@@ -840,6 +840,11 @@ fn sync_inner(path: &Path) -> Result<String, String> {
         }
     }
 
+    if ahead == 0 {
+        fast_forward(path)?;
+        return Ok(format!("rattrapé origin/main ({behind} commit(s))"));
+    }
+
     match git(path, &["rebase", "--autostash", "origin/main"]) {
         Ok(_) => Ok(format!("rattrapé origin/main ({behind} commit(s))")),
         Err(e) => {
@@ -847,6 +852,45 @@ fn sync_inner(path: &Path) -> Result<String, String> {
             Err(format!("conflit en rattrapant origin/main, rebase annulé : {e}"))
         }
     }
+}
+
+/// `git` sans recomposition NFC des chemins passés en argument : sous macOS
+/// avec `core.precomposeunicode=true`, git transformerait un chemin NFD en
+/// son jumeau NFC et agirait sur le mauvais fichier (TT3599).
+fn git_raw(path: &Path, args: &[&str]) -> Result<String, String> {
+    let mut all = vec!["-c", "core.precomposeunicode=false"];
+    all.extend_from_slice(args);
+    git(path, &all)
+}
+
+/// Avance rapide sur origin/main sans jamais laisser git supprimer un
+/// chemin NFD (TT3599). Sous APFS, NFD et NFC désignent le même fichier :
+/// `merge --ff-only` ou `rebase` effaceraient le NFC en retirant le NFD, ou
+/// refuseraient en le voyant présent sur le disque. On retire donc les
+/// jumeaux NFD de l'index seulement, on déplace HEAD (`reset --soft`), puis
+/// on n'écrit que les fichiers réellement modifiés par origin.
+fn fast_forward(path: &Path) -> Result<(), String> {
+    let index = git(path, &["ls-files", "-z"])?;
+    let index: HashSet<&str> = split_z(&index).collect();
+    let gone = git(path, &["diff", "--name-only", "-z", "--diff-filter=D", "HEAD", "origin/main"])?;
+    for f in split_z(&gone) {
+        let twin = nfc(f);
+        if twin != f && index.contains(twin.as_str()) {
+            git_raw(path, &["rm", "--cached", "--quiet", "--", f])?;
+        }
+    }
+
+    let todo = git(path, &["diff", "--name-only", "-z", "--cached", "origin/main"])?;
+    git(path, &["reset", "--soft", "origin/main"])?;
+    for f in split_z(&todo) {
+        if blob_at(path, "HEAD", f).is_some() {
+            git_raw(path, &["checkout", "HEAD", "--", f])?;
+        } else {
+            git_raw(path, &["rm", "--cached", "--quiet", "--", f])?;
+            let _ = std::fs::remove_file(path.join(f));
+        }
+    }
+    Ok(())
 }
 
 /// Chemins NFD suivis dont le jumeau NFC est suivi avec le même contenu
@@ -881,7 +925,7 @@ fn nfd_twins(path: &Path) -> Result<Vec<(String, String)>, String> {
 fn drop_nfd_twins(path: &Path) -> Result<usize, String> {
     let twins = nfd_twins(path)?;
     for (file, _) in &twins {
-        git(path, &["rm", "--cached", "--quiet", "--", file])?;
+        git_raw(path, &["rm", "--cached", "--quiet", "--", file])?;
         exclude_locally(path, file)?;
     }
     Ok(twins.len())
