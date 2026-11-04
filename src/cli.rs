@@ -25,6 +25,7 @@ pub fn try_dispatch(args: &[String]) -> bool {
         Some("merge-main") => "merge-main",
         Some("push") => "push",
         Some("sync") => "sync",
+        Some("ship") => "ship",
         Some("remotes") => "remotes",
         Some("add-github") => "add-github",
         Some("init-remote") => "init-remote",
@@ -40,6 +41,7 @@ pub fn try_dispatch(args: &[String]) -> bool {
         "merge-main" => run_merge_main(&args[2..]),
         "push" => run_push(&args[2..]),
         "sync" => run_sync(&args[2..]),
+        "ship" => run_ship(&args[2..]),
         "remotes" => run_remotes(&args[2..]),
         "add-github" => run_add_github(&args[2..]),
         "init-remote" => run_init_remote(&args[2..]),
@@ -117,6 +119,71 @@ fn run_sync(args: &[String]) {
         Ok(msg) => emit_ok(action, msg, None),
         Err(e) => {
             emit_err(action, &e);
+            exit(1);
+        }
+    }
+}
+
+/// TT3593 : flow tout-en-un sync → new-branch (si sur main) → commit →
+/// merge-main → push + miroirs. Un seul JSON ; `data.steps` détaille les
+/// étapes franchies, `data.shipped` vaut false s'il n'y avait rien à expédier.
+fn run_ship(args: &[String]) {
+    let action = "ship";
+    let mut path: Option<PathBuf> = None;
+    let mut message: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-m" | "--message" => message = args.get(i + 1).cloned(),
+            "--branch" => branch = args.get(i + 1).cloned(),
+            "--path" => path = args.get(i + 1).map(PathBuf::from),
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        i += 2;
+    }
+    let message = match message {
+        Some(m) if !m.is_empty() => m,
+        _ => {
+            emit_err(action, "usage: sodium ship -m <message> [--branch <feature/...>] [--path <dir>]");
+            exit(2);
+        }
+    };
+    let repo = resolve_repo(path, action);
+    let mut steps = Vec::new();
+    let result = git_ops::git_ship(&repo, &message, branch.as_deref(), &mut steps);
+    audit::log("cli", &repo, action, &message, result.as_ref().map(|_| "").map_err(|s| s.as_str()));
+    let mut steps_json: Vec<serde_json::Value> = steps
+        .iter()
+        .map(|s| json!({"step": s.step, "message": s.message}))
+        .collect();
+    match result {
+        Ok(None) => emit_ok(
+            action,
+            "Rien à expédier, main aligné sur origin",
+            Some(json!({"shipped": false, "steps": steps_json})),
+        ),
+        Ok(Some(cleaned)) => {
+            let (suffix, pushed, failed) = mirror_all(&repo, "main");
+            let msg = format!("Expédié : {}{}", message, suffix);
+            emit_ok(
+                action,
+                msg,
+                Some(json!({
+                    "shipped": true,
+                    "steps": steps_json,
+                    "branches_cleaned": cleaned,
+                    "mirrors": {"pushed": pushed, "failed": failed},
+                })),
+            );
+        }
+        Err(e) => {
+            steps_json.push(json!({"step": "error", "message": e}));
+            let r = ApiResponse { data: Some(json!({"shipped": false, "steps": steps_json})), ..ApiResponse::err(&e).with_action(action) };
+            println!("{}", serde_json::to_string(&r).unwrap_or_default());
             exit(1);
         }
     }

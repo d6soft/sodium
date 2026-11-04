@@ -732,6 +732,39 @@ fn benign_diff(path: &Path, file: &str) -> bool {
 ///   bénins (doublon) : la branche est alignée sur origin/main ;
 /// - sinon : `rebase --autostash origin/main`, annulé en cas de conflit.
 pub fn git_sync_origin(path: &Path) -> Result<String, String> {
+    let before = vanished(path);
+    let twins = nfd_twins(path).unwrap_or_default();
+    let msg = sync_inner(path)?;
+    // Un commit venu d'ailleurs qui retire des jumeaux NFD les efface du
+    // disque : on les remet (copie du NFC) et on les exclut localement,
+    // pour que Syncthing ne propage aucune suppression vers macOS.
+    let untracked: Vec<(String, String)> = twins
+        .into_iter()
+        .filter(|(f, _)| blob_at(path, "HEAD", f).is_none())
+        .collect();
+    restore_nfd_on_disk(path, &untracked);
+    for (f, _) in &untracked {
+        exclude_locally(path, f)?;
+    }
+    // Sous macOS, supprimer un chemin NFD (commit de nettoyage venu d'un
+    // autre poste) efface aussi son jumeau NFC, qui est le même fichier
+    // pour APFS. On restaure tout fichier suivi que le rattrapage a fait
+    // disparaître du disque.
+    let lost: Vec<String> = vanished(path).into_iter().filter(|f| !before.contains(f)).collect();
+    for f in &lost {
+        git(path, &["checkout", "HEAD", "--", f])?;
+    }
+    Ok(if lost.is_empty() { msg } else { format!("{msg}, {} fichier(s) restauré(s)", lost.len()) })
+}
+
+/// Fichiers suivis absents du disque.
+fn vanished(path: &Path) -> HashSet<String> {
+    git(path, &["ls-files", "--deleted", "-z"])
+        .map(|s| split_z(&s).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+fn sync_inner(path: &Path) -> Result<String, String> {
     if git_fetch(path).is_err() {
         return Ok("origin injoignable, rattrapage sauté".into());
     }
@@ -816,12 +849,10 @@ pub fn git_sync_origin(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Retire de l'index les chemins NFD dont le jumeau NFC est suivi avec le
-/// même contenu (TT3593, commits macOS sans `core.precomposeunicode`).
-/// Le fichier NFD est aussi supprimé du disque quand il est distinct du
-/// jumeau (Linux) ; sous macOS les deux noms désignent le même fichier.
-/// Refuse si le contenu diffère. Renvoie le nombre de doublons retirés.
-fn drop_nfd_twins(path: &Path) -> Result<usize, String> {
+/// Chemins NFD suivis dont le jumeau NFC est suivi avec le même contenu
+/// (TT3593, commits macOS sans `core.precomposeunicode`). Erreur si le
+/// contenu diffère.
+fn nfd_twins(path: &Path) -> Result<Vec<(String, String)>, String> {
     let listing = git(path, &["ls-files", "-s", "-z"])?;
     let index: std::collections::HashMap<String, String> = split_z(&listing)
         .filter_map(|l| {
@@ -830,7 +861,7 @@ fn drop_nfd_twins(path: &Path) -> Result<usize, String> {
         })
         .collect();
 
-    let mut dropped = 0;
+    let mut twins = Vec::new();
     for (file, blob) in &index {
         let twin = nfc(file);
         if twin == *file {
@@ -840,18 +871,105 @@ fn drop_nfd_twins(path: &Path) -> Result<usize, String> {
         if twin_blob != blob {
             return Err(format!("{twin} existe sous deux formes Unicode (NFC/NFD) au contenu différent — à arbitrer"));
         }
-        git(path, &["rm", "--cached", "--quiet", "--", file])?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let (a, b) = (path.join(file), path.join(&twin));
-            if let (Ok(ma), Ok(mb)) = (std::fs::metadata(&a), std::fs::metadata(&b)) {
-                if ma.ino() != mb.ino() {
-                    let _ = std::fs::remove_file(&a);
-                }
-            }
-        }
-        dropped += 1;
+        twins.push((file.clone(), twin));
     }
-    Ok(dropped)
+    Ok(twins)
+}
+
+/// Retire de l'index les jumeaux NFD (voir `nfd_twins`) sans toucher au
+/// disque, et les exclut localement. Renvoie le nombre de doublons retirés.
+fn drop_nfd_twins(path: &Path) -> Result<usize, String> {
+    let twins = nfd_twins(path)?;
+    for (file, _) in &twins {
+        git(path, &["rm", "--cached", "--quiet", "--", file])?;
+        exclude_locally(path, file)?;
+    }
+    Ok(twins.len())
+}
+
+/// Le merge du commit qui retire un jumeau NFD de l'index l'efface du disque.
+/// Sur un poste dont `~/dev` est synchronisé par Syncthing, cette
+/// suppression partirait vers macOS, où elle effacerait le fichier NFC.
+/// On remet donc le disque dans son état d'avant (copie du jumeau NFC).
+fn restore_nfd_on_disk(path: &Path, twins: &[(String, String)]) {
+    for (file, twin) in twins {
+        let (a, b) = (path.join(file), path.join(twin));
+        if !a.exists() && b.is_file() {
+            let _ = std::fs::copy(&b, &a);
+        }
+    }
+}
+
+/// Ajoute un chemin exact à `.git/info/exclude`. Ce fichier est local au
+/// poste : `.git` n'étant pas synchronisé par Syncthing, rien ne se propage
+/// aux autres postes. Sur un poste mixte Linux/macOS, on ne supprime jamais
+/// un jumeau NFD du disque : sous APFS, NFD et NFC désignent le même
+/// fichier, et Syncthing y propagerait la suppression.
+fn exclude_locally(path: &Path, file: &str) -> Result<(), String> {
+    let rel = git(path, &["rev-parse", "--git-path", "info/exclude"])?;
+    let exclude = path.join(rel.trim());
+    let mut pattern = String::from("/");
+    for c in file.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | '!' | '#') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    let current = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if current.lines().any(|l| l == pattern) {
+        return Ok(());
+    }
+    if let Some(dir) = exclude.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut content = current;
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&pattern);
+    content.push('\n');
+    std::fs::write(&exclude, content).map_err(|e| format!("{}: {e}", exclude.display()))
+}
+
+/// Étape franchie par `git_ship`.
+pub struct ShipStep {
+    pub step: &'static str,
+    pub message: String,
+}
+
+/// Flow `ship` (TT3593) : sync origin → branche si on est sur main →
+/// commit → merge dans main → push. S'arrête à la première erreur et
+/// renvoie les étapes franchies. Ok(None) : rien à expédier.
+pub fn git_ship(
+    path: &Path,
+    message: &str,
+    branch: Option<&str>,
+    steps: &mut Vec<ShipStep>,
+) -> Result<Option<usize>, String> {
+    let mut step = |s: &'static str, m: String| steps.push(ShipStep { step: s, message: m });
+
+    step("sync", git_sync_origin(path)?);
+
+    let dirty = git(path, &["status", "--porcelain", "--", ".", SYNC_CONFLICT_EXCLUDE])?;
+    if dirty.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let current = git(path, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string();
+    let feature = if current == "main" || current == "master" {
+        let name = branch.ok_or("sur main : --branch <feature/...|fix/...> requis")?;
+        step("new-branch", git_new_branch(path, name)?);
+        name.to_string()
+    } else {
+        current
+    };
+
+    let twins = nfd_twins(path)?;
+    step("commit", git_commit(path, message, &[])?);
+    let merged = git_merge_into_main(path, &feature);
+    restore_nfd_on_disk(path, &twins);
+    step("merge-main", merged?);
+    let (msg, cleaned) = git_push_main(path)?;
+    step("push", msg);
+    Ok(Some(cleaned))
 }

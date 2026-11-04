@@ -1,6 +1,6 @@
 [package]
 name = "sodium"
-version = "26.11.401"
+version = "26.11.402"
 edition = "2021"
 description = "Git TUI dashboard — dark ops style"
 
