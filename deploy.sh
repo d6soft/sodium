@@ -47,7 +47,8 @@ fi
 
 # Cargo.toml version (no leading zeros for semver compat)
 NEW_VERSION="${TODAY_PREFIX}${NEXT_SEQ}"
-sed -i "s/^version = \".*\"/version = \"${NEW_VERSION}\"/" "$CARGO_TOML"
+# -i.bak : accepted by both GNU and BSD (macOS) sed
+sed -i.bak "s/^version = \".*\"/version = \"${NEW_VERSION}\"/" "$CARGO_TOML" && rm -f "${CARGO_TOML}.bak"
 
 # VERSION file (zero-padded display format: YY.MM.DDxx)
 NEW_DISPLAY="${DISPLAY_PREFIX}${NEXT_SEQ}"
@@ -63,25 +64,32 @@ echo -e "  ${DIM}Building release...${RESET}"
 cargo build --release --manifest-path "${PROJECT_DIR}/Cargo.toml"
 
 # ── Install ─────────────────────────────────────────────────────────────
-echo -e "  ${DIM}Installing to ${INSTALL_DIR}...${RESET}"
-sudo mkdir -p "${INSTALL_DIR}"
-sudo cp "${TARGET_DIR}/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-sudo chmod +x "${INSTALL_DIR}/${BIN_NAME}"
+# macOS: ~/.local/bin/sodium links to target/release, no /opt copy needed.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    BIN_PATH="${TARGET_DIR}/release/${BIN_NAME}"
+    echo -e "  ${DIM}macOS: no /opt install, using ${BIN_PATH}${RESET}"
+else
+    BIN_PATH="${INSTALL_DIR}/${BIN_NAME}"
+    echo -e "  ${DIM}Installing to ${INSTALL_DIR}...${RESET}"
+    sudo mkdir -p "${INSTALL_DIR}"
+    sudo cp "${TARGET_DIR}/release/${BIN_NAME}" "${BIN_PATH}"
+    sudo chmod +x "${BIN_PATH}"
 
-# ── Symlink in PATH ────────────────────────────────────────────────────
-if [[ ! -L "/usr/local/bin/${BIN_NAME}" ]] || [[ "$(readlink -f /usr/local/bin/${BIN_NAME})" != "${INSTALL_DIR}/${BIN_NAME}" ]]; then
-    sudo ln -sf "${INSTALL_DIR}/${BIN_NAME}" "/usr/local/bin/${BIN_NAME}"
-    echo -e "  ${DIM}Symlink: /usr/local/bin/${BIN_NAME} → ${INSTALL_DIR}/${BIN_NAME}${RESET}"
+    # ── Symlink in PATH ────────────────────────────────────────────────
+    if [[ ! -L "/usr/local/bin/${BIN_NAME}" ]] || [[ "$(readlink -f /usr/local/bin/${BIN_NAME})" != "${BIN_PATH}" ]]; then
+        sudo ln -sf "${BIN_PATH}" "/usr/local/bin/${BIN_NAME}"
+        echo -e "  ${DIM}Symlink: /usr/local/bin/${BIN_NAME} → ${BIN_PATH}${RESET}"
+    fi
 fi
 
 echo ""
 echo -e "  ${GREEN}${BOLD}Deployed.${RESET}"
 echo -e "  ${DIM}Version: ${NEW_VERSION}${RESET}"
-echo -e "  ${DIM}Binary : ${INSTALL_DIR}/${BIN_NAME}${RESET}"
+echo -e "  ${DIM}Binary : ${BIN_PATH}${RESET}"
 echo -e "  ${DIM}Command: ${BIN_NAME}${RESET}"
 echo ""
 
 # ── Launch ──────────────────────────────────────────────────────────────
 echo -e "  ${CYAN}Launching...${RESET}"
 echo ""
-exec "${INSTALL_DIR}/${BIN_NAME}"
+exec "${BIN_PATH}"
