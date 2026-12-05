@@ -510,18 +510,19 @@ fn render_project_cards(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    // Calculate visible window for scrolling
-    let visible_height = inner.height as usize;
+    // Find where no-repo projects start
+    let separator_pos = app.projects.iter().position(|p| !p.has_git);
+    let has_no_repo = separator_pos.is_some();
+
+    // Calculate visible window for scrolling: the separator line before the
+    // NO REPO folders takes one row, so the window holds one project less.
+    let visible_height = (inner.height as usize).saturating_sub(has_no_repo as usize).max(1);
     let total = app.projects.len();
     let scroll_offset = if app.project_index >= visible_height {
         app.project_index - visible_height + 1
     } else {
         0
     };
-
-    // Find where no-repo projects start
-    let separator_pos = app.projects.iter().position(|p| !p.has_git);
-    let has_no_repo = separator_pos.is_some();
 
     let items: Vec<ListItem> = app
         .projects
